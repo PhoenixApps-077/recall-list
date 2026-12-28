@@ -1,9 +1,10 @@
 // THE STORE MAP
 // Copies USDA's public list of food stores once a week, one file per state. Every day it also looks at the store names
-// that shoppers sent in. A name that agrees with USDA's own listing is added by itself. Any other waits for the owner's OK.
+// that shoppers sent in. A name that agrees with USDA's own listing is added by itself. So is any other name once three
+// different phones have agreed on it, on three different days, with nobody disagreeing. The rest wait for the owner's OK.
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { cleanSign, fits } from './samestore.mjs';
+import { cleanSign, fits, words } from './samestore.mjs';
 
 const LIST = process.env.STORES_URL ?? 'https://services1.arcgis.com/RLQu0rK7h4kbsBq5/arcgis/rest/services/snap_retailer_location_data/FeatureServer/0';
 const FINDER = process.env.FINDER_URL ?? 'https://geocoding.geo.census.gov/geocoder/locations/onelineaddress';
@@ -26,14 +27,14 @@ async function ask(path, options) {
   }
   throw last;
 }
-const KIND = [[/restaurant|farmer|convenience/i, ''], [/super ?store/i, 'U'], [/super/i, 'S'], [/grocery/i, 'G'], [/special/i, 'P'], [/./, 'O']];
+const KIND = [[/restaurant|farmer/i, ''], [/convenience/i, 'C'], [/super ?store/i, 'U'], [/super/i, 'S'], [/grocery/i, 'G'], [/special/i, 'P'], [/./, 'O']];
 const kind = (t) => KIND.find(([re]) => re.test(t ?? ''))?.[1] ?? '';
 async function getUsda() {
   const about = await ask('', {}), field = (re) => about.fields?.find((f) => re.test(f.name))?.name;
   const F = { oid: about.objectIdField ?? field(/^objectid$/i), id: field(/^record_?id$/i), name: field(/^store_?name$/i), type: field(/^store_?type$/i), street: field(/^(?:store_?)?street(?:_?address)?$|^address$/i), extra: field(/^additional_?address$/i), city: field(/^city$/i), state: field(/^state$/i), zip: field(/^zip(?:_?code|5)?$/i), lat: field(/^lat/i), lon: field(/^lon/i) };
   const missing = ['oid', 'id', 'name', 'type', 'street', 'city', 'state', 'lat', 'lon'].filter((k) => !F[k]);
   if (missing.length) throw new Error(`USDA's list no longer has: ${missing.join(', ')}. Its columns are ${about.fields?.map((f) => f.name).join(', ')}`);
-  const where = `${F.type} <> 'Convenience Store'`, total = (await ask('/query', { where, returnCountOnly: true })).count, all = new Map();
+  const where = '1=1', total = (await ask('/query', { where, returnCountOnly: true })).count, all = new Map();
   if (!total) throw new Error("USDA's list came back empty");
   for (let got = 0; got < total;) {
     const page = (await ask('/query', { where, outFields: Object.values(F).filter(Boolean).join(','), returnGeometry: false, orderByFields: F.oid, resultOffset: got, resultRecordCount: Math.min(about.maxRecordCount ?? 1000, 2000) })).features;
@@ -47,13 +48,16 @@ async function getUsda() {
   }
   const states = {};
   for (const { state, row } of all.values()) (states[state] ??= []).push(row);
-  const before = Object.values(index.states).reduce((n, s) => n + s.stores, 0);
+  const before = Object.values(index.states).reduce((n, s) => n + s.stores + (s.small ?? 0), 0);
   if (before && all.size < before * 0.8) throw new Error(`USDA's list shrank from ${before} stores to ${all.size}, which is unlikely to be right`);
-  for (const [state, list] of Object.entries(states)) {
-    list.sort((a, b) => a[0] - b[0]);
+  // Bodegas and mini-marts go in a file of their own. Phones only fetch it when someone adds a store.
+  for (const [state, every] of Object.entries(states)) {
+    every.sort((a, b) => a[0] - b[0]);
+    const list = every.filter((r) => r[6] !== 'C'), small = every.filter((r) => r[6] === 'C');
+    writeFileSync(`stores/${state}-small.json`, rows(small));
     const text = rows(list), mark = createHash('sha1').update(text).digest('hex').slice(0, 10);
     if (index.states[state]?.mark !== mark) writeFileSync(`stores/${state}.json`, text);
-    index.states[state] = { stores: list.length, mark };
+    index.states[state] = { stores: list.length, small: small.length, mark };
   }
   index.made = new Date(now).toISOString();
   console.log(`USDA lists ${all.size.toLocaleString()} food stores in ${Object.keys(states).length} states and territories.`);
@@ -86,9 +90,9 @@ async function getSent() {
   if (!SENT) { console.log('No suggestions link yet, so this part was skipped.'); return []; }
   const res = await fetch(SENT, { signal: AbortSignal.timeout(60000) }), text = await res.text();
   if (!res.ok || /^\s*</.test(text)) throw new Error("the suggestions sheet didn't open. Check that it's published as comma-separated values");
-  const [head, ...list] = readCsv(text), col = (re) => head.findIndex((h) => re.test(h.trim())), a = col(/^listing$/i), b = col(/^sign$/i);
+  const [head, ...list] = readCsv(text), col = (re) => head.findIndex((h) => re.test(h.trim())), a = col(/^listing$/i), b = col(/^sign$/i), c = col(/^timestamp$/i);
   if (a < 0 || b < 0) throw new Error(`the suggestions sheet needs columns called Listing and Sign. It has: ${head.join(', ')}`);
-  return list.slice(-20000).map((r) => ({ key: (r[a] ?? '').trim(), sign: cleanSign(r[b]) })).filter((x) => /^[A-Z]{2}:\d{1,10}$/.test(x.key) && x.sign);
+  return list.slice(-20000).map((r) => { const [, key = '', phone = ''] = /^([A-Z]{2}:\d{1,10})(?::([a-z0-9]{8,16}))?$/.exec((r[a] ?? '').trim()) ?? []; return { key, phone, sign: cleanSign(r[b]), day: (r[c] ?? '').trim().split(/[ T]/)[0] }; }).filter((x) => x.key && x.sign);
 }
 
 // --- 4. the owner's list, kept as one GitHub issue with boxes to tick
@@ -96,17 +100,33 @@ const git = async (path, options = {}) => { const res = await fetch(`${API}/repo
 const code = (key, sign) => Buffer.from(JSON.stringify([key, sign])).toString('base64url');
 async function askOwner(waiting) {
   if (!TOKEN || !REPO) { if (waiting.length) console.log('Waiting:', waiting); return; }
-  const body = waiting.length ? `These names don't match what USDA lists at the address. If a name is right, tick **Yes**. If it isn't, tick **No**. Nothing else is needed.\n\n${waiting.slice(0, 50).map((w) => `**${w.sign}** for USDA's "${w.listed.replace(/[^\p{L}\p{N} &'.,#/-]/gu, '')}", ${w.where.replace(/[^\p{L}\p{N} &'.,#/-]/gu, '')}${w.now ? `. The map says ${w.now}` : ''}\n- [ ] Yes <!--yes ${code(w.key, w.sign)}-->\n- [ ] No <!--no ${code(w.key, w.sign)}-->`).join('\n\n')}` : 'Nothing is waiting right now.';
+  const body = waiting.length ? `These names don't match what USDA lists at the address, and shoppers haven't settled them yet. If a name is right, tick **Yes**. If it isn't, tick **No**. Nothing else is needed.\n\n${waiting.slice(0, 50).map((w) => `**${w.sign}** for USDA's "${w.listed.replace(/[^\p{L}\p{N} &'.,#/-]/gu, '')}", ${w.where.replace(/[^\p{L}\p{N} &'.,#/-]/gu, '')}${w.now ? `. The map says ${w.now}` : ''}\n- [ ] Yes <!--yes ${code(w.key, w.sign)}-->\n- [ ] No <!--no ${code(w.key, w.sign)}-->`).join('\n\n')}` : 'Nothing is waiting right now.';
   if (!issue) { if (waiting.length) { const post = (more) => git('/issues', { method: 'POST', body: JSON.stringify({ title: TITLE, body, ...more }) }); await post({ assignees: [REPO.split('/')[0]] }).catch(() => post({})); } return; }
   if (issue.body.replace(/\r/g, '') !== body || (issue.state === 'open') !== waiting.length > 0) await git(`/issues/${issue.number}`, { method: 'PATCH', body: JSON.stringify({ body, state: waiting.length ? 'open' : 'closed' }) });
 }
 
+// Is this address already a chain? Then a different name there is always the owner's call.
+let chains = null;
+const run = (name) => words(name).filter((w) => !/^\d+$/.test(w) && !/^(?:inc|llc|corp|co|ltd|store|stores|super|supermarket|market|mart|mini|minimart|food|foods|deli|grocery|gourmet|convenience|gas|corner|candy|news|smoke|shop|and|the|of)$/.test(w)).join(' ');
+function isChain(listed) {
+  if (!chains) { chains = new Map(); for (const st of Object.keys(index.states)) for (const kind_ of ['', '-small']) for (const r of read(`stores/${st}${kind_}.json`, [])) { const k = run(r[1]); if (k) chains.set(k, (chains.get(k) ?? 0) + 1); } }
+  return (chains.get(run(listed)) ?? 0) >= 5;
+}
+// Three phones, three days, one name.
+const alike = (a, b) => a.toLowerCase() === b.toLowerCase() || (fits(a, b) && fits(b, a));
+function agreed(all, listed) {
+  if (all.some((x) => !alike(x.sign, all[0].sign)) || isChain(listed)) return '';
+  const ok = all.filter((x) => x.phone && x.day); if (new Set(ok.map((x) => x.phone)).size < 3 || new Set(ok.map((x) => x.day)).size < 3) return '';
+  const ways = {}; for (const x of ok) ways[x.sign] = (ways[x.sign] ?? 0) + 1;
+  return Object.entries(ways).sort((a, b) => b[1] - a[1])[0][0];
+}
+
 let issue = null;
 try {
-  if (!(now - Date.parse(index.made) < 6.5 * DAY) || process.env.FRESH === 'true') { try { await getUsda(); } catch (e) { if (!index.made) throw e; trouble = 1; console.log(`::error::${e.message}. Last week's list was kept.`); } }
+  if (!(now - Date.parse(index.made) < 6.5 * DAY) || !Object.values(index.states).some((s) => s.small !== undefined) || process.env.FRESH === 'true') { try { await getUsda(); } catch (e) { if (!index.made) throw e; trouble = 1; console.log(`::error::${e.message}. Last week's list was kept.`); } }
   else console.log("USDA's list is less than a week old, so it wasn't fetched again.");
   const saved = read('stores/signs.json', {}), signs = { ...saved.signs }, extra = saved.extra ?? [], no = new Set(saved.no ?? []), cache = {};
-  const listing = (key) => { const [state, id] = key.split(':'); cache[state] ??= new Map(read(`stores/${state}.json`, []).map((r) => [String(r[0]), r])); return cache[state].get(id); };
+  const listing = (key) => { const [state, id] = key.split(':'); cache[state] ??= new Map([...read(`stores/${state}.json`, []), ...read(`stores/${state}-small.json`, [])].map((r) => [String(r[0]), r])); return cache[state].get(id); };
   await placeKnown(signs, extra);
   // Ticked boxes. Only people who can edit this repository can tick them.
   if (TOKEN && REPO) {
@@ -117,16 +137,20 @@ try {
   }
   let sent = []; try { sent = await getSent(); } catch (e) { trouble = 1; console.log(`::error::${e.message}`); }
   const waiting = new Map(); let added = 0;
+  const votes = Map.groupBy(sent.filter((x) => !no.has(`${x.key}|${x.sign.toLowerCase()}`)), (x) => x.key);
+  for (const [key, all] of votes) { const r = listing(key); if (!r || r[6] === 'O' || signs[key]) continue; const name = agreed(all, r[1]); if (name && !fits(name, r[1])) { signs[key] = name; added++; console.log(`Added ${name}: three phones agreed (${r[1]}, ${r[3]} ${key.slice(0, 2)})`); } }
   for (const { key, sign } of sent) {
     const r = listing(key), mark = `${key}|${sign.toLowerCase()}`;
     if (!r || r[6] === 'O' || no.has(mark) || (signs[key] && signs[key].toLowerCase() === sign.toLowerCase())) continue; // unknown listing, not a grocer, refused, or done
     if (!signs[key] && fits(sign, r[1])) { signs[key] = sign; added++; console.log(`Added ${sign} (${r[1]}, ${r[3]} ${key.slice(0, 2)})`); continue; }
-    if (signs[key] && fits(signs[key], sign)) continue; // the same name, written another way
+    if (signs[key] && (fits(signs[key], sign) || alike(signs[key], sign))) continue; // the same name, written another way
     waiting.set(mark, { key, sign, listed: r[1], where: `${r[2]}, ${r[3]} ${key.slice(0, 2)}`, now: signs[key], times: (waiting.get(mark)?.times ?? 0) + 1 });
   }
   for (const key of Object.keys(signs)) if (existsSync(`stores/${key.slice(0, 2)}.json`) && !listing(key)) { console.log(`${signs[key]} is no longer on USDA's list, so it was removed.`); delete signs[key]; }
-  const next = { version: 1, signs: Object.fromEntries(Object.entries(signs).sort()), extra, no: [...no].sort() }, text = JSON.stringify(next, null, 1);
-  writeFileSync('stores/signs.json', text); index.signs = createHash('sha1').update(JSON.stringify([next.signs, extra])).digest('hex').slice(0, 10);
+  // Small stores that have been named, with their places, since phones don't carry the small-store files.
+  const little = Object.keys(signs).sort().map((key) => [key, listing(key)]).filter(([, r]) => r?.[6] === 'C').map(([key, r]) => ({ name: signs[key], state: key.slice(0, 2), lat: r[4], lon: r[5] }));
+  const next = { version: 1, signs: Object.fromEntries(Object.entries(signs).sort()), extra, little, no: [...no].sort() }, text = JSON.stringify(next, null, 1);
+  writeFileSync('stores/signs.json', text); index.signs = createHash('sha1').update(JSON.stringify([next.signs, extra, little])).digest('hex').slice(0, 10);
   writeFileSync('stores/index.json', JSON.stringify(index));
   const ask_ = [...waiting.values()].filter((w) => signs[w.key]?.toLowerCase() !== w.sign.toLowerCase()).sort((a, b) => b.times - a.times);
   try { await askOwner(ask_); } catch (e) { trouble = 1; console.log(`::error::Couldn't update your list: ${e.message}`); }
