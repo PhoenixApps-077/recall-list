@@ -1,0 +1,35 @@
+name: Update the store map
+on:
+  schedule:
+    - cron: '41 7 * * *' # once a day
+  issues:
+    types: [edited] # when you tick a box
+  workflow_dispatch: # adds the "Run workflow" button
+permissions:
+  contents: write
+  issues: write
+concurrency: update
+jobs:
+  stores:
+    if: github.event_name != 'issues' || github.event.issue.user.login == 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Open the repository
+        run: git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+      - name: Check stores and suggestions
+        id: check
+        continue-on-error: true
+        env:
+          SUGGESTIONS_URL: ${{ secrets.SUGGESTIONS_URL }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node get-stores.mjs
+      - name: Save the map
+        run: |
+          git config user.name "Recall list"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add stores 2>/dev/null || true
+          git diff --cached --quiet || { git commit -m "Update the store map" && git push; }
+      - name: Report any trouble
+        if: steps.check.outcome == 'failure'
+        run: echo "Something went wrong above. Whatever could be saved was saved." && exit 1
