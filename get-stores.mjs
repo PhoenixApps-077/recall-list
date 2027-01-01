@@ -33,7 +33,7 @@ const KIND = [[/restaurant|farmer/i, ''], [/convenience/i, 'C'], [/super ?store/
 const kind = (t) => KIND.find(([re]) => re.test(t ?? ''))?.[1] ?? '';
 // New York State licenses every food store, and lists the name on the sign next to the company name. That fills in shops
 // USDA lists under a company name, and ones that don't take SNAP at all.
-const NYS = process.env.NYS_URL ?? 'https://data.ny.gov/api/views/9a8c-vfzj/rows.csv?accessType=DOWNLOAD';
+const NYS = (process.env.NYS_URL ?? 'https://data.ny.gov/api/v3/views/9a8c-vfzj/export.csv?accessType=DOWNLOAD https://data.ny.gov/resource/9a8c-vfzj.csv?$limit=200000').split(' '); // the second is a spare
 const BATCH = process.env.BATCH_URL ?? 'https://geocoding.geo.census.gov/geocoder/locations/addressbatch';
 const NOT_FOOD = /pharmac|\bdrugs?\b|\bcvs\b|walgreen|duane|rite aid|dollar|\b99 ?c|gopuff|hotel|\binn\b|\bgym\b|fitness|theat|cinema|staples|marshalls|maxx|home ?goods|best buy|michaels|hudson news|news ?stand|vape|smoke|tobacco|liquor|\bwines?\b|distribut|storage|vending|kiosk|cards?\b|gifts?\b|\btoys?\b|laundr|hardware|home depot|lowe.?s home|burlington|old navy|petco|petsmart|auto|church|school|college|hospital/i;
 const CORNER = /\bdeli\b|bodega|convenience|mini ?-?ma?rt|candy|\bgas\b|\bfuel|petro|mobil\b|\bshell\b|sunoco|\bbp\b|exxon|gulf|citgo|getty|speedway|7 ?-?eleven|stewart.?s|cumberland|quick ?chek|express|snack|coffee|caf[eé]|\bnews\b/i;
@@ -45,8 +45,13 @@ async function getNewYork() {
   const old = new Map(read('stores/new-york-state.json', []).map((r) => [r[0], r]));
   let list = [...old.values()];
   try {
-    const res = await fetch(NYS, { signal: AbortSignal.timeout(180000) }); if (!res.ok) throw new Error(`code ${res.status}`);
-    const [head, ...lines] = readCsv((await res.text()).replace(/^\uFEFF/, '')), at = (re) => head.findIndex((h) => re.test(h.trim()));
+    let text = '', why = '';
+    for (const url of NYS) {
+      try { const res = await fetch(url, { signal: AbortSignal.timeout(180000) }); if (res.ok) { text = await res.text(); break; } why = `code ${res.status}`; } catch (e) { why = e.message; }
+      console.log(`New York State's list didn't come from ${new URL(url).pathname} (${why}).`);
+    }
+    if (!text) throw new Error(why);
+    const [head, ...lines] = readCsv(text.replace(/^\uFEFF/, '')), at = (re) => head.findIndex((h) => re.test(h.replace(/_/g, ' ').trim()));
     const C = { id: at(/^license number$/i), op: at(/^operation type$/i), entity: at(/^entity name$/i), dba: at(/^dba name$/i), no: at(/^street number$/i), road: at(/^street name$/i), city: at(/^city$/i), zip: at(/^zip/i), size: at(/^square/i), geo: at(/^georeference$/i) };
     const gone = Object.keys(C).filter((k) => C[k] < 0); if (gone.length) throw new Error(`its columns have changed (${gone.join(', ')})`);
     const t = (v) => String(v ?? '').replace(/#{2,}/g, ' ').replace(/\s+/g, ' ').trim(), fresh = [];
@@ -57,8 +62,8 @@ async function getNewYork() {
       fresh.push([id, name, road, t(r[C.city]), lat ? Number(Number(lat).toFixed(5)) : same ? was[4] : null, lon ? Number(Number(lon).toFixed(5)) : same ? was[5] : null, Number(t(r[C.size]).replace(/,/g, '')) || 0, t(r[C.zip]).slice(0, 5), same ? was[8] ?? 0 : 0]);
     }
     if (fresh.length < Math.max(old.size * 0.8, process.env.NYS_URL ? 1 : 10000)) throw new Error(`only ${fresh.length} stores came back`);
-    list = fresh.sort((a, b) => a[0] - b[0]);
-  } catch (e) { trouble = 1; console.log(`::error::New York State's list: ${e.message}. ${old.size ? "Last week's was kept." : 'It was left out.'}`); }
+    list = fresh.sort((a, b) => a[0] - b[0]); index.newYork = true;
+  } catch (e) { trouble = 1; index.newYork = false; console.log(`::error::New York State's list: ${e.message}. ${old.size ? "Last week's was kept." : 'It was left out.'}`); }
   // Some have no place on the map. The Census Bureau's address finder fills those in, a thousand at a time. Two tries each.
   const lost = list.filter((r) => r[4] === null && r[8] < 2 && /^\d/.test(r[2])), began = Date.now();
   for (let i = 0; i < lost.length && Date.now() - began < 6 * 60000; i += 1000) {
@@ -256,7 +261,7 @@ function agreed(all, listed) {
 
 let issue = null;
 try {
-  if (!(now - Date.parse(index.made) < 6.5 * DAY) || index.style !== 3 || process.env.FRESH === 'true') { try { await getUsda(); } catch (e) { if (!index.made) throw e; trouble = 1; console.log(`::error::${e.message}. Last week's list was kept.`); } }
+  if (!(now - Date.parse(index.made) < 6.5 * DAY) || index.style !== 3 || !index.newYork || process.env.FRESH === 'true') { try { await getUsda(); } catch (e) { if (!index.made) throw e; trouble = 1; console.log(`::error::${e.message}. Last week's list was kept.`); } }
   else console.log("USDA's list is less than a week old, so it wasn't fetched again.");
   const saved = read('stores/signs.json', {}), signs = { ...saved.signs }, extra = saved.extra ?? [], no = new Set(saved.no ?? []), cache = {};
   const listing = (key) => { const [state, id] = key.split(':'); cache[state] ??= new Map([...read(`stores/${state}.json`, []), ...read(`stores/${state}-small.json`, [])].map((r) => [String(r[0]), r])); return cache[state].get(id); };
