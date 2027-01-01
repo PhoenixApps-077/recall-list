@@ -2,8 +2,10 @@
 // Copies USDA's public list of food stores once a week, one file per state. Every day it also looks at the store names
 // that shoppers sent in. A name that agrees with USDA's own listing is added by itself. So is any other name once three
 // different phones have agreed on it, on three different days, with nobody disagreeing. The rest wait for the owner's OK.
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { cleanSign, fits, words } from './samestore.mjs';
 
 const LIST = process.env.STORES_URL ?? 'https://services1.arcgis.com/RLQu0rK7h4kbsBq5/arcgis/rest/services/snap_retailer_location_data/FeatureServer/0';
@@ -59,12 +61,12 @@ async function getNewYork() {
   } catch (e) { trouble = 1; console.log(`::error::New York State's list: ${e.message}. ${old.size ? "Last week's was kept." : 'It was left out.'}`); }
   // Some have no place on the map. The Census Bureau's address finder fills those in, a thousand at a time. Two tries each.
   const lost = list.filter((r) => r[4] === null && r[8] < 2 && /^\d/.test(r[2])), began = Date.now();
-  for (let i = 0; i < lost.length && Date.now() - began < 10 * 60000; i += 1000) {
+  for (let i = 0; i < lost.length && Date.now() - began < 6 * 60000; i += 1000) {
     const some = lost.slice(i, i + 1000), form = new FormData();
     form.append('benchmark', 'Public_AR_Current');
     form.append('addressFile', new Blob([some.map((r) => `${r[0]},"${r[2].replace(/^(\d+)-(\d+)/, '$1$2').replace(/"/g, '')}","${r[3]}",NY,${r[7]}`).join('\n')], { type: 'text/csv' }), 'a.csv');
     try {
-      const res = await fetch(BATCH, { method: 'POST', body: form, signal: AbortSignal.timeout(300000) }); if (!res.ok) throw new Error(`code ${res.status}`);
+      const res = await fetch(BATCH, { method: 'POST', body: form, signal: AbortSignal.timeout(240000) }); if (!res.ok) throw new Error(`code ${res.status}`);
       const found = new Map(readCsv(await res.text()).filter((c) => c[2] === 'Match').map((c) => [Number(c[0]), c[5].split(',').map(Number)]));
       for (const r of some) { const p = found.get(r[0]); r[8]++; if (p?.length === 2 && p[1] > 40 && p[1] < 46) { r[4] = Number(p[1].toFixed(5)); r[5] = Number(p[0].toFixed(5)); } }
     } catch (e) { console.log(`The address finder didn't answer (${e.message}), so it'll be tried again next week.`); break; }
@@ -86,6 +88,74 @@ function joinNewYork(usda, state) {
     usda.push([9000000000 + s[0], sign, s[2], s[3], s[4], s[5], CORNER.test(sign) ? 'C' : s[6] >= 8000 && /super|market/i.test(sign) ? 'S' : 'P', s[7]]); added++;
   }
   console.log(`${named.toLocaleString()} New York stores got the name on their sign, and ${added.toLocaleString()} more were added.`);
+}
+
+// Overture Maps is a free, open list of places, made by Microsoft, Meta, Amazon and others. It adds the food shops that
+// USDA doesn't list, in every state, and the names on the signs of those it lists under a company name. The whole list is
+// enormous, so DuckDB, a free database tool, reads only the food shops out of it. There's a new edition about once a month.
+const CATALOG = process.env.OVERTURE_URL ?? 'https://stac.overturemaps.org/catalog.json', DUCKDB = '1.5.6';
+const SHOPS = ['grocery_store', 'butcher_shop', 'specialty_foods_store', 'produce_store', 'health_food_store', 'fishmonger', 'seafood_market', 'cheese_shop', 'imported_food_store', 'herb_and_spice_store'];
+const NOT_SHOP = /\b(?:atm|coinstar|bitcoin|western union|lockers?|redbox|catering|restaurant|pizza|pizzeria|grill|cafeteria|pickup|delivery|warehouse|wholesale|corporate|office|headquarters|supplements?|vitamins?|nutrition|herbalife|gnc|cbd|dispensary|cannabis|processing|slaughter|taxidermy|food bank|pantry)\b/i;
+const ABROAD = ['PR', 'VI'];
+async function getOverture() {
+  const res = await fetch(CATALOG, { signal: AbortSignal.timeout(60000) }); if (!res.ok) throw new Error(`its catalog answered with code ${res.status}`);
+  const edition = String((await res.json()).latest ?? ''); if (!/^\d{4}-\d\d-\d\d\.\d+$/.test(edition)) throw new Error("its catalog doesn't say which edition is newest");
+  if (edition === index.overture?.edition && index.overture.style === 1 && process.env.FRESH !== 'true') { console.log(`Overture's newest edition is still ${edition}, so its stores were kept.`); return null; }
+  const dir = mkdtempSync(`${tmpdir()}/overture-`), env = { PATH: process.env.PATH, HOME: dir }; // the tool never sees this repository's secrets
+  let tool = process.env.DUCKDB_TOOL;
+  if (!tool) {
+    const zip = await fetch(`https://github.com/duckdb/duckdb/releases/download/v${DUCKDB}/duckdb_cli-linux-amd64.zip`, { signal: AbortSignal.timeout(120000) }); if (!zip.ok) throw new Error(`the database tool couldn't be downloaded (code ${zip.status})`);
+    writeFileSync(`${dir}/duckdb.zip`, Buffer.from(await zip.arrayBuffer())); execFileSync('unzip', ['-q', `${dir}/duckdb.zip`, '-d', dir], { env }); tool = `${dir}/duckdb`; chmodSync(tool, 0o755);
+  }
+  const quoted = (list) => list.map((x) => `'${x}'`).join(', ');
+  const sql = `INSTALL httpfs; LOAD httpfs; SET s3_region = 'us-west-2';
+COPY (
+  SELECT id, names.primary AS name, addresses[1].freeform AS road, addresses[1].locality AS city, addresses[1].region AS region, addresses[1].country AS country, addresses[1].postcode AS zip,
+    CAST(bbox.ymin AS DOUBLE) AS lat, CAST(bbox.xmin AS DOUBLE) AS lon, confidence AS sure
+  FROM read_parquet('s3://overturemaps-us-west-2/release/${edition}/theme=places/type=place/*')
+  WHERE bbox.xmin BETWEEN -180 AND -64 AND bbox.ymin BETWEEN 17 AND 72
+    AND list_has_any(taxonomy.hierarchy, [${quoted(SHOPS)}])
+    AND addresses[1].country IN (${quoted(['US', ...ABROAD])})
+    AND confidence >= 0.6 AND coalesce(operating_status, 'open') = 'open'
+) TO '${dir}/places.json' (FORMAT json);`;
+  try { execFileSync(tool, ['-bail', '-c', sql], { env, cwd: dir, timeout: 10 * 60000, stdio: ['ignore', 'ignore', 'pipe'] }); }
+  catch (e) { throw new Error(e.code === 'ETIMEDOUT' ? 'reading it took more than 10 minutes' : `the database tool said: ${String(e.stderr ?? e.message).replace(/\s+/g, ' ').trim().slice(0, 400)}`); }
+  const t = (v) => String(v ?? '').replace(/\s+/g, ' ').trim(), places = [];
+  for (const line of readFileSync(`${dir}/places.json`, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    const x = JSON.parse(line), name = t(x.name).replace(/\//g, ' '), state = ABROAD.includes(x.country) ? x.country : t(x.region).toUpperCase().replace(/^US-/, '');
+    if (!cleanSign(name) || name.length < 3 || !/^[A-Z]{2}$/.test(state) || SUFFIX.test(name) || NOT_FOOD.test(name) || NOT_SHOP.test(name)) continue;
+    places.push({ state, id: 8000000000 + parseInt(createHash('sha1').update(String(x.id)).digest('hex').slice(0, 12), 16) % 1000000000, name, road: t(x.road), city: t(x.city), zip: t(x.zip).slice(0, 5), lat: Number(x.lat.toFixed(5)), lon: Number(x.lon.toFixed(5)), sure: Number(x.sure) || 0 });
+  }
+  if (places.length < (process.env.DUCKDB_TOOL ? 1 : 20000)) throw new Error(`only ${places.length} food shops came back`);
+  index.overture = { edition, style: 1 };
+  console.log(`Overture's ${edition} edition has ${places.length.toLocaleString()} US food shops.`);
+  return places;
+}
+const isOverture = (r) => r[0] >= 8000000000 && r[0] < 9000000000;
+function joinOverture(states, fresh) {
+  let named = 0, added = 0, raised = 0;
+  for (const [state, list] of Object.entries(states)) {
+    // No new edition? Then what it gave last time is used again, and checked against USDA's newest list.
+    const last = fresh ? [] : [...read(`stores/${state}.json`, []), ...read(`stores/${state}-small.json`, [])], was = new Map(last.map((r) => [r[0], r]));
+    if (!fresh) for (const r of list) { const w = was.get(r[0]); if (w && r[6] === 'C' && w[6] === 'G') { r[6] = 'G'; raised++; } if (w && !r[1].includes('/') && w[1].startsWith(`${r[1]}/`)) { r[1] = w[1]; named++; } }
+    const places = fresh ? fresh.get(state) ?? [] : last.filter(isOverture).map((r) => ({ state, id: r[0], name: r[1], road: r[2], city: r[3], lat: r[4], lon: r[5], zip: r[7], sure: 1 }));
+    const there = new Map(), around = new Map(), ids = new Set(), box = (lat, lon) => `${Math.floor(lat / 0.004)},${Math.floor(lon / 0.004)}`, put = (map, k, r) => (map.has(k) ? map.get(k).push(r) : map.set(k, [r]));
+    const key = (road, zip) => `${street(road)}|${zip}`, place = (r) => { put(there, key(r[2], r[7]), r); put(around, box(r[4], r[5]), r); ids.add(r[0]); };
+    list.forEach(place);
+    for (const p of places.sort((a, b) => b.sure - a.sure || a.id - b.id)) {
+      const same = (/^\d/.test(p.road) && p.zip && there.get(key(p.road, p.zip))) || [];
+      const near = []; for (const a of [-0.004, 0, 0.004]) for (const b of [-0.004, 0, 0.004]) near.push(...(around.get(box(p.lat + a, p.lon + b)) ?? []));
+      const far = (r) => Math.hypot((r[4] - p.lat) * 111000, (r[5] - p.lon) * 111000 * Math.cos(p.lat * Math.PI / 180)), twin = [...same, ...near.filter((r) => far(r) < 250)].find((r) => fits(p.name, r[1]) || fits(r[1].split('/').at(-1), p.name));
+      // USDA calls some small grocers convenience stores, which phones don't suggest.
+      if (twin) { if (twin[6] === 'C' && !CORNER.test(twin[1]) && !CORNER.test(p.name)) { twin[6] = 'G'; raised++; } continue; }
+      if (same.length) { for (const r of same) if (r[6] !== 'O' && !isOverture(r) && COMPANY.test(r[1].split('/').at(-1).trim())) { r[1] = `${r[1]}/${p.name}`; named++; if (r[6] === 'C' && !CORNER.test(p.name)) { r[6] = 'G'; raised++; } } continue; }
+      if (p.sure < 0.75) continue;
+      let id = p.id; while (ids.has(id)) id = id === 8999999999 ? 8000000000 : id + 1;
+      const row = [id, p.name, p.road, p.city, p.lat, p.lon, CORNER.test(p.name) ? 'C' : 'G', p.zip]; list.push(row); place(row); added++;
+    }
+  }
+  console.log(`From Overture: ${added.toLocaleString()} stores added, ${named.toLocaleString()} signs named, and ${raised.toLocaleString()} small grocers brought out of the convenience stores.`);
 }
 
 async function getUsda() {
@@ -111,6 +181,9 @@ async function getUsda() {
   const count = all.size + (index.added ?? 0);
   if (before && count < before * 0.8) throw new Error(`USDA's list shrank from ${before} stores to ${count}, which is unlikely to be right`);
   if (states.NY) joinNewYork(states.NY, await getNewYork());
+  let places = null;
+  try { places = await getOverture(); } catch (e) { trouble = 1; console.log(`::error::Overture's list: ${e.message}. ${index.overture ? "Last time's stores were kept." : 'It was left out, and will be tried again tomorrow.'}`); }
+  joinOverture(states, places && Map.groupBy(places, (p) => p.state));
   // Bodegas and mini-marts go in a file of their own. Phones only fetch it when someone adds a store.
   for (const [state, every] of Object.entries(states)) {
     every.sort((a, b) => a[0] - b[0]);
@@ -120,7 +193,7 @@ async function getUsda() {
     if (index.states[state]?.mark !== mark) writeFileSync(`stores/${state}.json`, text);
     index.states[state] = { stores: list.length, small: small.length, mark };
   }
-  index.added = (states.NY ?? []).filter((r) => r[0] >= 9000000000).length; index.style = 2;
+  index.added = Object.values(states).flat().filter((r) => r[0] >= 8000000000).length; index.style = index.overture ? 3 : 2;
   index.made = new Date(now).toISOString();
   console.log(`USDA lists ${all.size.toLocaleString()} food stores in ${Object.keys(states).length} states and territories.`);
 }
@@ -183,7 +256,7 @@ function agreed(all, listed) {
 
 let issue = null;
 try {
-  if (!(now - Date.parse(index.made) < 6.5 * DAY) || index.style !== 2 || process.env.FRESH === 'true') { try { await getUsda(); } catch (e) { if (!index.made) throw e; trouble = 1; console.log(`::error::${e.message}. Last week's list was kept.`); } }
+  if (!(now - Date.parse(index.made) < 6.5 * DAY) || index.style !== 3 || process.env.FRESH === 'true') { try { await getUsda(); } catch (e) { if (!index.made) throw e; trouble = 1; console.log(`::error::${e.message}. Last week's list was kept.`); } }
   else console.log("USDA's list is less than a week old, so it wasn't fetched again.");
   const saved = read('stores/signs.json', {}), signs = { ...saved.signs }, extra = saved.extra ?? [], no = new Set(saved.no ?? []), cache = {};
   const listing = (key) => { const [state, id] = key.split(':'); cache[state] ??= new Map([...read(`stores/${state}.json`, []), ...read(`stores/${state}-small.json`, [])].map((r) => [String(r[0]), r])); return cache[state].get(id); };
